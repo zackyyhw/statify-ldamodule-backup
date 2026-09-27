@@ -6,7 +6,8 @@ use crate::models::{result::BoxMTest, AnalysisData, DiscriminantConfig};
 
 use super::core::{
     AnalyzedDataset, calculate_covariance, calculate_log_determinant,
-    extract_analyzed_dataset, get_stepwise_selected_variables, EPSILON,
+    extract_analyzed_dataset, get_stepwise_selected_variables, is_rank_deficient,
+    push_analysis_warning, EPSILON,
 };
 
 /// Calculates Box's M test for homogeneity of covariance matrices.
@@ -38,7 +39,7 @@ pub fn calculate_box_m_test(
     data: &AnalysisData,
     config: &DiscriminantConfig,
 ) -> Result<BoxMTest, String> {
-    web_sys::console::log_1(&"Executing calculate_box_m_test".into());
+    crate::debug_log!("Executing calculate_box_m_test");
 
     // Extract analyzed dataset
     let dataset = match extract_analyzed_dataset(data, config) {
@@ -59,18 +60,84 @@ pub fn calculate_box_m_test(
             .collect()
     };
 
-    web_sys::console::log_1(&format!(
-        "Box M: using {} variables: {:?}",
+    crate::debug_log!("Box M: using {} variables: {:?}",
         variables.len(),
-        variables
-    ).into());
+        variables);
 
+    box_m_test_for(
+        &dataset,
+        &variables,
+        "box_m_test",
+        "Note: Tests null hypothesis of equal population covariance matrices.",
+    )
+}
+
+/// Box's M on `variables` of an already-extracted dataset.
+///
+/// Split out of `calculate_box_m_test` so Separate-groups classification can run
+/// the same test on the canonical discriminant function scores (SPSS displays
+/// that test under /CLASSIFY=SEPARATE). `warning_context` labels the warning raised
+/// when groups have to be left out of the test.
+pub fn box_m_test_for(
+    dataset: &AnalyzedDataset,
+    variables: &[String],
+    warning_context: &str,
+    note: &str,
+) -> Result<BoxMTest, String> {
     // Compute per-group covariance matrices and log determinants
-    let (group_covs, group_log_dets, group_sizes) =
+    let (all_group_covs, all_group_log_dets, all_group_sizes, all_group_names) =
         compute_group_covariances(&dataset, &variables)?;
 
-    if group_covs.is_empty() {
-        return Err("No valid groups for Box's M test".to_string());
+    // Groups with n ≤ 1 have no covariance matrix at all.
+    let too_small: Vec<&String> = dataset
+        .group_labels
+        .iter()
+        .filter(|g| !all_group_names.contains(g))
+        .collect();
+    let mut excluded: Vec<String> = too_small
+        .iter()
+        .map(|g| format!("group {} (fewer than 2 cases)", g))
+        .collect();
+
+    // A singular group covariance matrix has no log determinant: the SVD-based value
+    // would be a pseudo-determinant over the nonzero singular values only, which biases
+    // M. Such groups are excluded from the test, as SPSS does.
+    let mut group_covs = Vec::new();
+    let mut group_log_dets = Vec::new();
+    let mut group_sizes = Vec::new();
+    for i in 0..all_group_covs.len() {
+        if is_rank_deficient(&all_group_covs[i]) {
+            excluded.push(format!(
+                "group {} (singular covariance matrix, n = {}, p = {})",
+                all_group_names[i],
+                all_group_sizes[i],
+                variables.len()
+            ));
+        } else {
+            group_covs.push(all_group_covs[i].clone());
+            group_log_dets.push(all_group_log_dets[i]);
+            group_sizes.push(all_group_sizes[i]);
+        }
+    }
+
+    if group_covs.len() < 2 {
+        return Err(format!(
+            "Box's M cannot be computed: no test can be performed with fewer than two nonsingular group covariance matrices{}.",
+            if excluded.is_empty() {
+                String::new()
+            } else {
+                format!(" (excluded: {})", excluded.join("; "))
+            }
+        ));
+    }
+    if !excluded.is_empty() {
+        push_analysis_warning(
+            warning_context,
+            format!(
+                "Box's M was computed without {}. Its log determinant is not defined, so the test covers only the remaining groups.",
+                excluded.join("; ")
+            ),
+        );
     }
 
     let p = variables.len(); // Number of variables
@@ -79,6 +146,12 @@ pub fn calculate_box_m_test(
 
     // Compute pooled covariance matrix
     let pooled_cov_matrix = compute_pooled_covariance_matrix(&group_covs, &group_sizes);
+    if is_rank_deficient(&pooled_cov_matrix) {
+        return Err(format!(
+            "Box's M cannot be computed: the pooled within-groups covariance matrix of [{}] is singular (a predictor is a linear combination of the others).",
+            variables.join(", ")
+        ));
+    }
     let pooled_log_det = calculate_log_determinant(&pooled_cov_matrix);
 
     // Compute Box's M statistic: M = (n-g)log|S| - Σ(nᵢ-1)log|Sᵢ|
@@ -125,13 +198,10 @@ pub fn calculate_box_m_test(
         1.0
     };
 
-    // Add explanatory note based on Box's M documentation
-    let note = "Note: Tests null hypothesis of equal population covariance matrices.".to_string();
+    let note = note.to_string();
 
-    web_sys::console::log_1(&format!(
-        "Box M Result: M={}, f_approx={}, df1={}, df2={}, p_value={}, c1={}, c2={}, b={}",
-        box_m, f_approx, v1, v2, p_value, c1, c2, b
-    ).into());
+    crate::debug_log!("Box M Result: M={}, f_approx={}, df1={}, df2={}, p_value={}, c1={}, c2={}, b={}",
+        box_m, f_approx, v1, v2, p_value, c1, c2, b);
 
     Ok(BoxMTest {
         box_m,
@@ -158,17 +228,19 @@ pub fn calculate_box_m_test(
 /// * `variables` - The variables to include in the covariance matrices
 ///
 /// # Returns
-/// A tuple containing (covariance matrices, log determinants, group sizes)
+/// A tuple containing (covariance matrices, log determinants, group sizes, group labels)
+/// for the groups with at least two cases
 fn compute_group_covariances(
     dataset: &AnalyzedDataset,
     variables: &[String],
-) -> Result<(Vec<DMatrix<f64>>, Vec<f64>, Vec<usize>), String> {
+) -> Result<(Vec<DMatrix<f64>>, Vec<f64>, Vec<usize>, Vec<String>), String> {
     let mut group_covs = Vec::new();
     let mut group_log_dets = Vec::new();
     let mut group_sizes = Vec::new();
+    let mut group_names = Vec::new();
 
     // Process each group in parallel
-    let results: Vec<Option<(DMatrix<f64>, f64, usize)>> = dataset
+    let results: Vec<Option<(DMatrix<f64>, f64, usize, String)>> = dataset
         .group_labels
         .par_iter()
         .map(|group| {
@@ -205,7 +277,7 @@ fn compute_group_covariances(
             match compute_group_covariance_matrix(dataset, group, variables) {
                 Ok(cov_matrix) => {
                     let log_det = calculate_log_determinant(&cov_matrix);
-                    Some((cov_matrix, log_det, group_size))
+                    Some((cov_matrix, log_det, group_size, group.clone()))
                 }
                 Err(_) => None,
             }
@@ -214,17 +286,18 @@ fn compute_group_covariances(
 
     // Collect valid results
     for result in results {
-        if let Some((cov, log_det, size)) = result {
+        if let Some((cov, log_det, size, name)) = result {
             group_covs.push(cov);
             group_log_dets.push(log_det);
             group_sizes.push(size);
+            group_names.push(name);
         }
     }
 
-    Ok((group_covs, group_log_dets, group_sizes))
+    Ok((group_covs, group_log_dets, group_sizes, group_names))
 }
 
-/// Computes the covariance matrix for a specific group.
+/// Covariance matrix of one group, Sᵢ = Σ (x − x̄ᵢ)(x − x̄ᵢ)ᵀ / (nᵢ − 1).
 ///
 /// # Parameters
 /// * `dataset` - The analyzed dataset
@@ -361,7 +434,7 @@ fn compute_c1_factor(p: usize, k: usize, group_sizes: &[usize], total_sample_siz
     let denominator = 6.0 * (p_f64 + 1.0) * (k_f64 - 1.0);
 
     if denominator > EPSILON {
-        numerator / denominator // A₁, bukan ρ = 1 − A₁: aproksimasi F memakai A₁ langsung
+        numerator / denominator // A₁ itself, not ρ = 1 − A₁
     } else {
         0.0
     }
